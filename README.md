@@ -68,6 +68,45 @@ Final delivered configs (`launchers/`):
   session cold-read 728,780 tokens in one pass and grew to ~762K tokens of context
   with ~99.9% cache reuse per follow-up turn.
 
+## Update (2026-12-08): Qwen4-35B-A3B on the same rig
+
+After the TP fix above was confirmed upstream, we continued on this same rig
+with **Qwen4-35B-A3B** and reached a stable dual-card configuration. The full
+report was filed upstream as
+[Niko1221/Strata#8742](https://github.com/Niko1221/Strata/issues/8742).
+
+**Final method: layer split + MTP (not tensor parallel).** The production
+configuration does **not** use TP. It uses **layer split** (split 15 or 16 of
+40 layers) with the model's native **MTP** draft head, INT8 KV, vision
+enabled, 1M context cap. The TP path itself was verified clean after the
+packed-upload fix (see fork #6), but for this model the layer-split path
+measured better on this asymmetric x16 + x4 topology, so that is what the
+final configuration uses.
+
+Driver-level GPU setting for all Qwen4 runs below: core clock locked at
+2800 MHz (absolute, Adrenalin) and power limit +10%. The two cards are **not**
+P2P peers (host-staged exchange).
+
+**Measured results — two calibres, kept separate. Do not merge them.**
+
+| Calibre | Configuration | Decode tok/s | Prefill tok/s |
+|---|---|---:|---:|
+| A — daily serve, real session | UD-IQ4_XS, layer split 15, RPW2, vision on, 1M context; one real working session at ~637K tokens of context, 10 requests, ~50% cache reuse | **152.0** (running average) | **4,282** (running average; cold reads 4,332 / 4,276 / 4,288) |
+| B — same-session test bench | UD-Q4_K_M, commit-async multi-GPU + route-prior (G2) + layer split 16 | **128.85** | **4,396** at 26K / **5,057** at 53K / **5,380** at 112K input |
+
+**Negative result: DFlash2 drafting.** We generalised the built-in DFlash2
+drafter to the Qwen4 geometry in an isolated build and ran same-session A/B
+tests against MTP on the IQ4_XS target. DFlash2 lost on decode in every arm:
+**-7.5% to -11% vs MTP**, both with the original Q4_0 draft pack and with a
+Q8_0 pack repacked from the RadixArk BF16 checkpoint, so the loss is not
+explained by draft-pack quantisation alone. DFlash2 did measure **+10-22% on
+long-context prefill** in the same tests. On this rig/target, MTP remains the
+right default for decode.
+
+Limitations for this section: single rig, Windows/WDDM only; results do not
+transfer directly to symmetric x8/x8 or Linux setups. Calibres A and B are
+different quantisations and different measurement types.
+
 ## Known limitations — read before citing
 
 - **One intermittent cold-start wrong answer is on record and its root cause is
@@ -97,6 +136,7 @@ Final delivered configs (`launchers/`):
 
 - Full report to the fork: nicejunjie/Strata-rdna3#6
 - Engine-level report to upstream: Niko1221/Strata#5480
+- Qwen4-35B-A3B final results on this rig: Niko1221/Strata#8742
 
 ## Credits and license
 
@@ -125,7 +165,20 @@ Final delivered configs (`launchers/`):
 decode 100.0 tok/s。交付两份带视觉的启动配置：256K（pin32）与 1M
 （共享 KV 引擎、pin16 / reserve2048 / lend97，128K 输入已验）。
 
+**Qwen4-35B-A3B 更新（2026-12-08）**：同一台机器、TP 修复确认后继续测
+Qwen4-35B-A3B，定版走**层切（split 15/16）＋原生 MTP**，不用 TP（TP 本身
+已验干净，但在此 x16＋x4 非对称拓扑上层切实测更好）；INT8 KV、视觉开、
+1M 上下文上限，驱动层双卡锁频 2800 MHz＋功率 +10%。两组口径分开、不许合并：
+①日常 serve 实测（UD-IQ4_XS、split 15＋RPW2、约 637K 上下文真实会话、
+10 请求、约 50% 缓存复用）decode 运行均值 **152.0**、prefill 运行均值
+**4,282** tok/s；②同会话测试口径（UD-Q4_K_M、C＋G2＋split 16）decode
+**128.85**、prefill 26K **4,396** / 53K **5,057** / 112K **5,380** tok/s。
+DFlash2 草稿在 IQ4_XS 上同会话 A/B 判负：decode 输 MTP **7.5–11%**
+（长上下文 prefill 反赢 10–22%），定版仍用 MTP。完整报告见上游
+Niko1221/Strata#8742。
+
 必须标明的边界：曾出现一次冷启动偶发错答、**根因未定位**（同配置此后 3+3 次
 冷启动全过），故启动文件标为 Test；完整 1M 单次输入未验证，「1M」是配置上限，
 最长已验单次输入为 261,888 token（256K 配置）与 131,072 token（1M 配置）。
 细节见 `docs/` 四份报告。
+
