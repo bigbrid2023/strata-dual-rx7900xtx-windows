@@ -75,6 +75,48 @@ with **Qwen4-35B-A3B** and reached a stable dual-card configuration. The full
 report was filed upstream as
 [Niko1221/Strata#8742](https://github.com/Niko1221/Strata/issues/8742).
 
+### Bring-up first: the three small surgeries (+ one hidden pit) that made Qwen4 run at all
+
+Before any tuning, the stock engine would not run this model correctly.
+Strata already contained geometry matching Qwen4 almost item for item; what
+blocked it was three small mismatches in how the GGUF is interpreted, plus
+one RDNA3-specific trap. These are the fixes described in our video report of
+the first test. They were applied in the `q4_lite` build / pack generation
+used on this rig (`q4_lite` + `attn_qkv_gate` virtual-split +
+`nextn_predict_layers` patches); they are documented here, they are not
+shipped as patch files in this repo, whose patch set covers the earlier
+Qwen3.8 dual-card work above.
+
+1. **Separate the hidden MTP layer.** The GGUF reports 41 layers, but layer
+   41 is not a main transformer layer — it is the NextN/MTP draft layer.
+   Counting it as a main layer breaks the geometry. Fix: deduct it
+   (`nextn_predict_layers = 1`), run the main model as 40 layers, and handle
+   MTP through its own runtime path.
+2. **Split the fused tensors, losslessly.** Four groups of fused tensors in
+   the model file do not match the shapes the engine expects. Fix: split
+   them apart virtually at load/pack time (the `attn_qkv_gate` virtual split
+   is one of them) — a pure re-layout, no values changed, no precision lost.
+3. **Keep the big PLE table in host memory, not VRAM.** The ~10 GiB PLE
+   (n-gram embedding) table is looked up one row per token; putting it in
+   VRAM would evict the things that must stay resident. Fix: `--ple-io ram`
+   (host RAM / mmap). That is what leaves room on the two cards for 512K
+   INT8 KV with **100% of experts resident** — the precondition for both
+   high prefill and high decode on this model.
+
+**The hidden pit:** one RDNA3 kernel (`fused_gr`, the RDNA3 BF16
+hyper-connection kernel at LR=256) makes MTP output NaN. With it on,
+speculative acceptance is **0%**; with `STRATA_GR_RDNA=0` it recovers to a
+measured **61.3-74.1%**. (A later build repaired this kernel; the first-test
+configuration below ran with it off.)
+
+First-test result with only these fixes in place (512K, INT8 KV, 100%
+experts resident, MTP on — a separate, earlier calibre from A/B below):
+**prefill 5,120 tok/s at 26K, 5,930 at 53K, 6,348 cold-read at 100K;
+decode median 105.4 tok/s, peak 119.0**, needle retrieval passed at both
+tested depths, arithmetic 5/5, with 6.83 + 2.90 GiB of VRAM still free.
+Everything in calibres A/B below is tuning stacked on top of this working
+base.
+
 **Final method: layer split + MTP (not tensor parallel).** The production
 configuration does **not** use TP. It uses **layer split** (split 15 or 16 of
 40 layers) with the model's native **MTP** draft head, INT8 KV, vision
@@ -168,7 +210,18 @@ decode 100.0 tok/s。交付两份带视觉的启动配置：256K（pin32）与 1
 **Qwen4-35B-A3B 更新（2026-12-08）**：同一台机器、TP 修复确认后继续测
 Qwen4-35B-A3B，定版走**层切（split 15/16）＋原生 MTP**，不用 TP（TP 本身
 已验干净，但在此 x16＋x4 非对称拓扑上层切实测更好）；INT8 KV、视觉开、
-1M 上下文上限，驱动层双卡锁频 2800 MHz＋功率 +10%。两组口径分开、不许合并：
+1M 上下文上限，驱动层双卡锁频 2800 MHz＋功率 +10%。先说跑通的前提——视频里讲的三处小手术＋一个暗坑（首测时做的，
+在 q4_lite 构建/打包侧，不在本仓 patch 文件里）：①41 层里藏的第 41 层
+其实是 MTP 草稿层，先扣掉（`nextn_predict_layers=1`），主模型按 40 层跑；
+②四组融合张量与引擎预期形状对不上，加载时虚拟拆开（`attn_qkv_gate`
+虚拟切分是其一），只改布局、零损；③约 10G 的 PLE 大表放主机内存
+（`--ple-io ram`）、不进显存，才腾得出地方让 512K INT8 KV＋专家 100%
+常驻——这是高 prefill 与高 decode 的共同前提。暗坑：RDNA3 的 `fused_gr`
+核在 LR=256 下让 MTP 吐 NaN，关掉（`STRATA_GR_RDNA=0`）后投机接受率
+从 0 涨到实测 61.3–74.1%。只做完这几处时首测即达：prefill 26K 5,120 /
+53K 5,930 / 100K 冷读 6,348，decode 中位 105.4、峰值 119.0（此为首测
+口径，与下面两组分开）。其后再叠层切＋MTP 定版调优，才有下面的数。
+两组口径分开、不许合并：
 ①日常 serve 实测（UD-IQ4_XS、split 15＋RPW2、约 637K 上下文真实会话、
 10 请求、约 50% 缓存复用）decode 运行均值 **152.0**、prefill 运行均值
 **4,282** tok/s；②同会话测试口径（UD-Q4_K_M、C＋G2＋split 16）decode
