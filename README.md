@@ -149,6 +149,54 @@ Limitations for this section: single rig, Windows/WDDM only; results do not
 transfer directly to symmetric x8/x8 or Linux setups. Calibres A and B are
 different quantisations and different measurement types.
 
+### Update (2026-12-13): 2026-12-07 MTP draft weights
+
+The next gain did not come from another engine rewrite. On the same Windows
+dual-RX 7900 XTX rig and the same local `strata.exe.r13rpw2` engine, we replaced
+only the roughly 2 GB Qwen4 MTP draft weights with the 2026-12-07 revision
+(`mtp_rt_20261207`), then retuned the speculation depth. The synthetic bench,
+the real agent session and the Q4_K_M follow-up are different calibres and are
+kept separate below.
+
+**UD-IQ4_XS synthetic bench.** Layer split 15, 1M configured context, INT8 KV,
+262,144 KV tokens resident, PLE in host RAM, vision off for the bench. Using
+total generated tokens divided by total decode time, the new MTP at
+`--spec 4 --spec-min-p 0.50` moved CODE5 from **197.7 to 235.6 tok/s (+19.1%)**
+and the three prose prompts from **170.6 to 186.2 tok/s (+9.2%)**. In the
+separate depth sweep (independent restarts, decode timing off),
+`--spec 6 --spec-min-p 0.45` reached **250.4 tok/s aggregate on CODE5**, versus
+236.3 for spec 4 in that sweep (**+6.0%**, all five code prompts faster), with a
+**285.8 tok/s single-prompt peak** and the arithmetic gate still **5/5**. Prose
+was effectively tied across spec 4/5/6 at about 182.2-182.3 tok/s, so spec 6 is
+a code/agent-work choice, not a universal prose win.
+
+**Real production session.** The IQ4_XS serve was then started with vision on,
+1M configured context, YaRN x4, layer split 15 and
+`--spec 6 --spec-min-p 0.45`. The engine log for the first 20 real requests
+shows **13,023 generated tokens at 305.9 tok/s aggregate decode**. The fastest
+long output generated **1,729 tokens at 345.9 tok/s** from a 19,072-token
+prompt. Extending the same log window to 29 requests gives 22,509 generated
+tokens at 310.5 tok/s and 86.3% draft acceptance. This was a high-cache-reuse
+agent session (largest prompt 35,944 tokens), not a cold synthetic bench and
+not evidence for very-long-context decode.
+
+**UD-Q4_K_M does not get the same depth.** In a separate follow-up (layer split
+20, 512K configured context, vision off, decode timing on), the new MTP at
+spec 4 / min-p 0.50 moved CODE5 aggregate decode from **189.6 to 219.9 tok/s
+(+16.0%)** and prose from 159.1 to 168.1 tok/s (+5.6%). Forcing spec 6 /
+min-p 0.45 added only 0.9% on code, lost 3.9% on prose and failed the arithmetic
+gate at **4/5**, so Q4_K_M stays at **spec 4 / min-p 0.50** on this rig.
+
+Current settings from this round:
+
+- UD-IQ4_XS, 1M + vision: 2026-12-07 MTP, `--spec 6 --spec-min-p 0.45`
+- UD-Q4_K_M: 2026-12-07 MTP, `--spec 4 --spec-min-p 0.50`
+
+Boundaries: one rig only; the bench scripts did not record GPU clocks,
+temperature or power; IQ4_XS spec 6 still needs a fresh very-long-context and
+image-understanding validation, and Q4_K_M was not revalidated for vision,
+prefill, needle retrieval or 1M in this round.
+
 ## Known limitations — read before citing
 
 - **One intermittent cold-start wrong answer is on record and its root cause is
@@ -234,4 +282,14 @@ Niko1221/Strata#8742。
 冷启动全过），故启动文件标为 Test；完整 1M 单次输入未验证，「1M」是配置上限，
 最长已验单次输入为 261,888 token（256K 配置）与 131,072 token（1M 配置）。
 细节见 `docs/` 四份报告。
-
+**Qwen4 新版 MTP 更新（2026-12-13）**：同一台双 7900 XTX、同一本地引擎，
+只把约 2G 的 MTP 草稿权重换成 12 月 7 日新版（`mtp_rt_20261207`）并重调草稿深度。
+UD-IQ4_XS 合成 bench（split 15、无视觉）按总 token÷总 decode 时间算：新版 MTP
+spec 4 的 CODE5 从 197.7 升到 **235.6 tok/s（+19.1%）**；独立扫频中
+`--spec 6 --spec-min-p 0.45` 的 CODE5 合计 **250.4 tok/s**、单题峰值 **285.8**、
+数学门禁 5/5，散文与 spec 4/5 基本打平。切回 1M＋视觉生产 serve 后，原始引擎日志
+记录前 20 个真实请求共生成 13,023 token、decode 合计 **305.9 tok/s**；单轮连续输出
+1,729 token 达 **345.9 tok/s**。这是高缓存复用的真实 agent 会话（最大 prompt 35,944），
+不是冷读 bench 或超长上下文定版。UD-Q4_K_M 另测（split 20、512K、无视觉）：
+spec 4 的 CODE5 从 189.6 升到 **219.9 tok/s（+16.0%）**；强开 spec 6 只再快 0.9%、
+散文反而 -3.9% 且数学门禁 4/5，因此 Q4_K_M 守 `--spec 4 --spec-min-p 0.50`。
